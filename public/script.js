@@ -1,9 +1,8 @@
-// обрано vue 3 (глобальна збірка через cdn): компоненти й реактивність зручні для view-сторінок,
-// а сам роутер (routes, matchRoute, hashchange) написаний вручну без vue-router
+// обрано vue 3 (глобальна збірка через cdn); власний hash-роутер (практикум 13)
+// безпека (практикум 15): рендер тексту лише через інтерполяцію Vue (textContent, без innerHTML/v-html),
+// сувора валідація даних із API та форми, зберігання savedEvents у localStorage лише в fallback-режимі
 
-const API_YEAR = new Date().getFullYear();
-const API_COUNTRY = 'UA';
-const API_URL = `https://date.nager.at/api/v3/PublicHolidays/${API_YEAR}/${API_COUNTRY}`;
+const API_URL = '/api/events';
 
 const FILTER_CATEGORIES = { all: 'Усі', music: 'Музика', art: 'Мистецтво', theater: 'Театр', holiday: 'Свята' };
 const FORM_CATEGORIES = { music: 'Музика', art: 'Мистецтво', theater: 'Театр', holiday: 'Свято' };
@@ -21,6 +20,8 @@ const SOON_DAYS = 5;
 const PROGRESS_WINDOW_DAYS = 30;
 const PROGRESS_MIN_PERCENT = 5;
 const STAGGER_MAX_STEPS = 8;
+const MAX_TEXT_LENGTH = 150;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 class ApiError extends Error {
     constructor(message, { status, cause } = {}) {
@@ -31,11 +32,6 @@ class ApiError extends Error {
 }
 
 const toLocalISO = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-const dateWithOffset = (offsetDays) => {
-    const d = new Date();
-    d.setDate(d.getDate() + offsetDays);
-    return toLocalISO(d);
-};
 
 const shortenText = (text, max = 60) => {
     if (text.length <= max) return text;
@@ -43,6 +39,41 @@ const shortenText = (text, max = 60) => {
     const lastSpace = cut.lastIndexOf(' ');
     return (lastSpace > 0 ? cut.slice(0, lastSpace) : cut).trimEnd() + '…';
 };
+
+// перевірка формату YYYY-MM-DD і реальності календарної дати
+function isValidISODate(value) {
+    if (typeof value !== 'string' || !ISO_DATE_RE.test(value)) return false;
+    const [y, m, d] = value.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+const sanitizeText = (value, maxLength = MAX_TEXT_LENGTH) =>
+    typeof value === 'string' ? value.trim().slice(0, maxLength) : '';
+
+// валідація й нормалізація події з API або локального сховища (захист від пошкоджених чи зайвих полів)
+function normalizeEvent(raw, { requireCategory = false, isApi = false } = {}) {
+    if (!raw || typeof raw !== 'object') return null;
+    const validId = typeof raw.id === 'number' || (typeof raw.id === 'string' && raw.id.trim().length > 0);
+    if (!validId) return null;
+
+    const name = sanitizeText(raw.name ?? raw.title);
+    if (!name || !isValidISODate(raw.date)) return null;
+
+    const hasValidCategory = Object.hasOwn(FORM_CATEGORIES, raw.category);
+    if (requireCategory && !hasValidCategory) return null;
+
+    const normalized = {
+        id: raw.id,
+        name,
+        category: hasValidCategory ? raw.category : '',
+        date: raw.date,
+        location: sanitizeText(raw.location) || DEFAULT_LOCATION,
+        engName: sanitizeText(raw.engName)
+    };
+    if (isApi) normalized.isApi = true;
+    return normalized;
+}
 
 const clock = Vue.reactive({ today: toLocalISO(new Date()) });
 setInterval(() => {
@@ -65,37 +96,19 @@ const compareByNearest = (a, b) => {
     return pastA ? daysB - daysA : daysA - daysB;
 };
 
-const INITIAL_EVENTS = [
-    { id: 1, name: 'Симфонічний концерт просто неба', category: 'music', date: dateWithOffset(5), location: 'Міський парк' },
-    { id: 2, name: 'Виставка сучасного мистецтва', category: 'art', date: dateWithOffset(-3), location: 'Галерея сучасного мистецтва' },
-    { id: 3, name: 'Театральна вистава "Тіні"', category: 'theater', date: dateWithOffset(0), location: 'Міський драматичний театр' },
-    { id: 4, name: 'Хор', category: 'music', date: dateWithOffset(12), location: 'Концертний зал' }
-];
-
-function normalizeSavedEvent(raw) {
-    if (!raw || !raw.date) return null;
-    if (typeof raw.id !== 'number' && typeof raw.id !== 'string') return null;
-    const name = raw.name ?? raw.title;
-    if (!name) return null;
-    return {
-        id: raw.id,
-        date: String(raw.date),
-        name: String(name),
-        category: Object.hasOwn(FORM_CATEGORIES, raw.category) ? raw.category : '',
-        engName: raw.engName ? String(raw.engName) : '',
-        location: raw.location ? String(raw.location) : DEFAULT_LOCATION
-    };
-}
-
 function saveToLocalStorage(items) {
     try { localStorage.setItem(LS_KEY, JSON.stringify(items)); } catch (error) { console.error(error); }
+}
+
+function clearLocalStorageItems() {
+    try { localStorage.removeItem(LS_KEY); } catch (error) { console.error(error); }
 }
 
 function loadFromLocalStorage() {
     try {
         const raw = localStorage.getItem(LS_KEY);
         const parsed = raw ? JSON.parse(raw) : [];
-        return Array.isArray(parsed) ? parsed.map(normalizeSavedEvent).filter(Boolean) : [];
+        return Array.isArray(parsed) ? parsed.map(item => normalizeEvent(item)).filter(Boolean) : [];
     } catch (error) {
         console.error(error);
         return [];
@@ -157,6 +170,8 @@ async function migrateFromLocalStorage() {
     if (existingItems.length === 0 && oldItems.length > 0) {
         for (const oldItem of oldItems) await addItem(oldItem);
     }
+    // після перенесення в IndexedDB очищуємо дубль із localStorage
+    clearLocalStorageItems();
     localStorage.setItem(MIGRATION_FLAG_KEY, 'true');
 }
 
@@ -204,7 +219,7 @@ const EventDateMixin = {
     }
 };
 
-// методи анімації списку для view зі списками карток (у шаблони доступні лише методи компонента)
+// методи анімації списку для view зі списками карток
 const ListAnimationMixin = {
     methods: {
         staggerIndex(index) { return Math.min(index, STAGGER_MAX_STEPS); },
@@ -238,7 +253,7 @@ const BaseEventCard = {
             <p v-if="!isSavedView && isNear" class="near-label">🔥 Найближча подія</p>
 
             <h3>
-                <a :href="'#/events/' + eventId" data-link class="card-link" :title="name">{{ shortenedName }}</a>
+                <a :href="detailsHref" data-link class="card-link" :title="name">{{ shortenedName }}</a>
             </h3>
             <p v-if="engName" class="event-eng-name">{{ engName }}</p>
             <p class="event-date">{{ formattedDate }}</p>
@@ -257,7 +272,10 @@ const BaseEventCard = {
             </button>
         </article>
     `,
-    computed: { shortenedName() { return shortenText(this.name); } }
+    computed: {
+        shortenedName() { return shortenText(this.name); },
+        detailsHref() { return `#/events/${encodeURIComponent(String(this.eventId))}`; }
+    }
 };
 
 const EventDetails = {
@@ -279,7 +297,7 @@ const EventDetails = {
     `
 };
 
-// view-компоненти (сторінки spa); inheritAttrs: false, щоб зайві props кореня не потрапляли в dom як атрибути
+// view-компоненти (сторінки spa)
 const HomeView = {
     inheritAttrs: false,
     mixins: [ListAnimationMixin],
@@ -300,9 +318,10 @@ const HomeView = {
         }
     },
     methods: {
-        isSaved(id) { return this.savedEvents.some(e => e.id === id); },
+        isSaved(id) { return this.savedEvents.some(e => String(e.id) === String(id)); },
         submitForm() {
             if (this.newEvent.name.length < 3 || this.newEvent.location.length < 2) return;
+            if (!Object.hasOwn(FORM_CATEGORIES, this.newEvent.category) || !isValidISODate(this.newEvent.date)) return;
             this.$emit('add-event', { ...this.newEvent });
             this.newEvent.name = ''; this.newEvent.location = ''; this.newEvent.category = ''; this.newEvent.date = '';
         }
@@ -323,8 +342,8 @@ const HomeView = {
             <section id="add-event-section" class="add-event-section">
                 <h2>Додати нову подію</h2>
                 <form id="add-event-form" class="add-event-form" @submit.prevent="submitForm">
-                    <div class="form-group"><label>Назва події:</label><input type="text" v-model.trim="newEvent.name" required pattern=".{3,}"></div>
-                    <div class="form-group"><label>Місце проведення:</label><input type="text" v-model.trim="newEvent.location" required pattern=".{2,}"></div>
+                    <div class="form-group"><label>Назва події:</label><input type="text" v-model.trim="newEvent.name" required pattern=".{3,}" maxlength="150"></div>
+                    <div class="form-group"><label>Місце проведення:</label><input type="text" v-model.trim="newEvent.location" required pattern=".{2,}" maxlength="150"></div>
                     <div class="form-group">
                         <label>Категорія:</label>
                         <select v-model="newEvent.category" required>
@@ -385,13 +404,80 @@ const DetailView = {
     inheritAttrs: false,
     components: { 'event-details': EventDetails },
     props: ['events', 'savedEvents', 'routeParams', 'formCategories', 'backTarget', 'isLoading'],
+    data() {
+        return {
+            remoteEvent: null,
+            remoteError: '',
+            isRemoteLoading: false
+        };
+    },
     computed: {
-        // запис шукається за id серед уже наявних даних, без мережевого запиту
-        event() {
-            const id = String(this.routeParams.id);
-            return this.events.find(e => String(e.id) === id)
-                || this.savedEvents.find(e => String(e.id) === id)
+        cachedEvent() {
+            const id = this.routeParams.id;
+            if (!id) return null;
+            return this.events.find(e => String(e.id) === String(id))
+                || this.savedEvents.find(e => String(e.id) === String(id))
                 || null;
+        },
+        event() {
+            return this.cachedEvent || this.remoteEvent;
+        }
+    },
+    watch: {
+        'routeParams.id': {
+            immediate: true,
+            handler() {
+                this.remoteEvent = null;
+                this.remoteError = '';
+                this.fetchIfMissing();
+            }
+        },
+        isLoading(loading) {
+            if (!loading) this.fetchIfMissing();
+        }
+    },
+    methods: {
+        async fetchIfMissing() {
+            const id = this.routeParams.id;
+            if (!id || this.isLoading || this.cachedEvent) return;
+
+            const reqSeq = (this._reqSeq = (this._reqSeq || 0) + 1);
+            this.isRemoteLoading = true;
+            this.remoteError = '';
+
+            try {
+                let response;
+                try {
+                    response = await fetch(`${API_URL}/${encodeURIComponent(id)}`);
+                } catch (networkError) {
+                    throw new ApiError('Помилка з\'єднання із сервером.', { cause: networkError });
+                }
+
+                if (!response.ok) {
+                    let serverMessage = 'Не вдалося завантажити подію з сервера.';
+                    try {
+                        const errBody = await response.json();
+                        if (errBody && typeof errBody.error === 'string') serverMessage = errBody.error;
+                    } catch { /* відповідь не містить JSON */ }
+                    throw new ApiError(serverMessage, { status: response.status });
+                }
+
+                const rawData = await response.json();
+                const normalized = normalizeEvent(rawData, { requireCategory: true, isApi: true });
+                if (!normalized) {
+                    throw new ApiError('Сервер повернув некоректні дані події.', { status: response.status });
+                }
+                if (this._reqSeq !== reqSeq) return;
+                this.remoteEvent = normalized;
+            } catch (error) {
+                if (this._reqSeq !== reqSeq) return;
+                console.error(`Помилка завантаження події (статус: ${error.status ?? 'немає'}):`, error);
+                this.remoteError = error instanceof ApiError
+                    ? (error.status ? `${error.message} (HTTP ${error.status}).` : error.message)
+                    : 'Сталася помилка при отриманні деталей події.';
+            } finally {
+                if (this._reqSeq === reqSeq) this.isRemoteLoading = false;
+            }
         }
     },
     template: `
@@ -401,8 +487,8 @@ const DetailView = {
                 :category-label="formCategories[event.category]" :date="event.date"
                 :location="event.location" :eng-name="event.engName">
             </event-details>
-            <p v-else-if="isLoading" class="status-msg status-loading">Завантаження даних...</p>
-            <p v-else class="empty-msg status-error">Подію не знайдено. Спробуйте оновити події на головній сторінці.</p>
+            <p v-else-if="isLoading || isRemoteLoading" class="status-msg status-loading">Завантаження даних...</p>
+            <p v-else class="empty-msg status-error">{{ remoteError || 'Подію не знайдено.' }}</p>
         </section>
     `
 };
@@ -433,13 +519,20 @@ function matchRoute(path) {
         if (routeParts.length !== pathParts.length) continue;
 
         const params = {};
+        let decodeFailed = false;
         const isMatch = routeParts.every((part, i) => {
             if (part.startsWith(':')) {
-                params[part.slice(1)] = pathParts[i];
-                return true;
+                try {
+                    params[part.slice(1)] = decodeURIComponent(pathParts[i]);
+                    return true;
+                } catch {
+                    decodeFailed = true;
+                    return false;
+                }
             }
             return part === pathParts[i];
         });
+        if (decodeFailed) return null;
         if (isMatch) return { view: route.view, params };
     }
     return null;
@@ -447,7 +540,6 @@ function matchRoute(path) {
 
 const getPath = () => window.location.hash.slice(1) || '/';
 
-// скрол відновлюємо вручну для кожного маршруту, щоб браузер не конфліктував з перемальовуванням
 const scrollPositions = {};
 if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
 
@@ -456,7 +548,7 @@ const app = Vue.createApp({
     setup() { return { filterCategories: FILTER_CATEGORIES, formCategories: FORM_CATEGORIES }; },
     data() {
         return {
-            events: [...INITIAL_EVENTS],
+            events: [],
             savedEvents: [],
             useLocalFallback: false,
             isStorageReady: false,
@@ -473,17 +565,13 @@ const app = Vue.createApp({
     },
     computed: {
         isDataLoading() { return this.isApiLoading || !this.isStorageReady; },
-        // кнопка "Повернутися" веде на список, з якого відкрили деталі, або на головну
         backTarget() { return ['/', '/saved'].includes(this.previousRoute) ? this.previousRoute : '/'; },
-        // на сторінці деталей підсвічуємо розділ, з якого прийшли
         activeNav() { return this.currentViewComponent === 'DetailView' ? this.backTarget : this.currentRoute; }
     },
-    // маршрут визначається синхронно до першого рендеру, щоб не було блимання чужої сторінки
     created() {
         this.applyRoute(getPath());
     },
     async mounted() {
-        // делегування кліків по a[data-link]; клік із модифікаторами лишаємо браузеру (нова вкладка)
         document.addEventListener('click', (event) => {
             if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
             const link = event.target.closest('a[data-link]');
@@ -493,13 +581,14 @@ const app = Vue.createApp({
         });
         window.addEventListener('hashchange', this.handleRouting);
 
-        // події з api живуть у пам'яті, тому завантажуємо їх при кожному старті, паралельно з читанням сховища
         this.loadApiData();
 
         try {
             await migrateFromLocalStorage();
-            this.savedEvents = await getAllItems();
-            saveToLocalStorage(this.savedEvents);
+            const stored = await getAllItems();
+            this.savedEvents = stored.map(item => normalizeEvent(item)).filter(Boolean);
+            // коли IndexedDB доступна, не дублюємо дані в localStorage
+            clearLocalStorageItems();
         } catch (error) {
             this.useLocalFallback = true;
             this.savedEvents = loadFromLocalStorage();
@@ -529,38 +618,45 @@ const app = Vue.createApp({
         },
 
         addEvent(newEventData) {
-            this.events.push({ id: this.nextId++, ...newEventData });
+            const event = normalizeEvent({ id: this.nextId++, ...newEventData }, { requireCategory: true });
+            if (!event) return;
+            this.events.push(event);
         },
 
         toggleFavorite(id) {
-            const isSaved = this.savedEvents.some(e => e.id === id);
+            const isSaved = this.savedEvents.some(e => String(e.id) === String(id));
             return isSaved ? this.removeFavorite(id) : this.addFavorite(id);
         },
 
         async addFavorite(id) {
-            const source = this.events.find(e => e.id === id);
+            const source = this.events.find(e => String(e.id) === String(id));
             if (!source) return;
-            const record = {
-                id: source.id,
-                date: source.date,
-                name: source.name,
-                category: source.category,
-                engName: source.engName || '',
-                location: source.location
-            };
+            // зберігаємо лише мінімально необхідні публічні поля події
+            const record = normalizeEvent(source);
+            if (!record) return;
 
             try {
-                if (this.useLocalFallback) { this.savedEvents = [...this.savedEvents, record]; }
-                else { await addItem(record); this.savedEvents = await getAllItems(); }
-                saveToLocalStorage(this.savedEvents);
+                if (this.useLocalFallback) {
+                    this.savedEvents = [...this.savedEvents, record];
+                    saveToLocalStorage(this.savedEvents);
+                } else {
+                    await addItem(record);
+                    const stored = await getAllItems();
+                    this.savedEvents = stored.map(item => normalizeEvent(item)).filter(Boolean);
+                }
             } catch (error) { console.error('Помилка збереження події:', error); }
         },
 
         async removeFavorite(id) {
             try {
-                if (this.useLocalFallback) { this.savedEvents = this.savedEvents.filter(e => e.id !== id); }
-                else { await deleteItem(id); this.savedEvents = await getAllItems(); }
-                saveToLocalStorage(this.savedEvents);
+                if (this.useLocalFallback) {
+                    this.savedEvents = this.savedEvents.filter(e => String(e.id) !== String(id));
+                    saveToLocalStorage(this.savedEvents);
+                } else {
+                    await deleteItem(id);
+                    const stored = await getAllItems();
+                    this.savedEvents = stored.map(item => normalizeEvent(item)).filter(Boolean);
+                }
             } catch (error) { console.error('Помилка видалення події:', error); }
         },
 
@@ -569,28 +665,48 @@ const app = Vue.createApp({
             this.apiStatusClass = 'status-loading';
             this.isApiLoading = true;
             try {
-                const response = await fetch(API_URL);
-                if (!response.ok) throw new ApiError('Не вдалося завантажити дані з сервера.', { status: response.status });
-                const data = await response.json();
+                let response;
+                try {
+                    response = await fetch(API_URL);
+                } catch (networkError) {
+                    throw new ApiError('Помилка з\'єднання із сервером.', { cause: networkError });
+                }
 
-                const apiEvents = data.map((holiday, index) => ({
-                    id: 'api-' + index + '-' + holiday.date,
-                    name: holiday.localName,
-                    engName: holiday.name,
-                    category: 'holiday',
-                    location: 'Україна',
-                    date: holiday.date,
-                    isApi: true
-                }));
+                if (!response.ok) {
+                    let serverMessage = response.status === 404
+                        ? 'Дані про події не знайдено.'
+                        : 'Не вдалося завантажити дані з сервера.';
+                    try {
+                        const errBody = await response.json();
+                        if (errBody && typeof errBody.error === 'string') serverMessage = errBody.error;
+                    } catch { /* відповідь не містить JSON */ }
+                    throw new ApiError(serverMessage, { status: response.status });
+                }
+
+                let data;
+                try {
+                    data = await response.json();
+                } catch (parseError) {
+                    throw new ApiError('Сервер повернув некоректну відповідь.', { status: response.status, cause: parseError });
+                }
+
+                if (!Array.isArray(data)) {
+                    throw new ApiError('Сервер повернув некоректну відповідь.', { status: response.status });
+                }
+
+                const apiEvents = data
+                    .map(item => normalizeEvent(item, { requireCategory: true, isApi: true }))
+                    .filter(Boolean);
+
                 this.events = [...this.events.filter(e => !e.isApi), ...apiEvents];
-                this.apiStatusMessage = `Успішно завантажено свят: ${apiEvents.length}`;
+                this.apiStatusMessage = `Успішно завантажено подій: ${apiEvents.length}`;
                 this.apiStatusClass = 'status-success';
             } catch (error) {
-                console.error(error);
+                console.error(`Помилка завантаження API (статус: ${error.status ?? 'немає'}):`, error);
                 this.apiStatusClass = 'status-error';
                 this.apiStatusMessage = error instanceof ApiError
-                    ? `Помилка сервера (${error.status}).`
-                    : 'Помилка при завантаженні API.';
+                    ? (error.status ? `${error.message} (${error.status})` : error.message)
+                    : 'Сталася помилка при обробці даних.';
             } finally {
                 this.isApiLoading = false;
             }
